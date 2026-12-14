@@ -1,0 +1,8 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+This project incorporates FM6373 SPWM timing and register profiles derived from
+kingdo9/rpi-rgb-led-matrix_pwm_experiment (fork of hzeller/rpi-rgb-led-matrix),
+which is licensed under the GNU General Public License version 2.0 or later.
+
+Full license text: https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt

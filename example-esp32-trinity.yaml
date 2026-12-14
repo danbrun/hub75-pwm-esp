@@ -1,0 +1,98 @@
+esphome:
+  name: esp32-trinity-fm6373
+  friendly_name: FM6373 Matrix Display
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+# Pull the driver from your GitHub repo once pushed:
+external_components:
+  - source:
+      type: git
+      url: https://github.com/YOUR_USERNAME/hub75-pwm-esp
+      ref: main
+    components: [fm6373_hub75]
+  # Or while testing locally before pushing:
+  # - source:
+  #     type: local
+  #     path: /home/danb/Projects/hub75-pwm-esp/components
+
+# Optional: Home Assistant brightness slider (0..100%)
+number:
+  - platform: template
+    name: "Matrix Brightness"
+    min_value: 0
+    max_value: 100
+    step: 5
+    initial_value: 40
+    optimistic: true
+    set_action:
+      - lambda: |-
+          id(matrix_display).set_brightness(static_cast<uint8_t>(x));
+
+# Optional: Home Assistant display on/off switch
+switch:
+  - platform: template
+    name: "Matrix Display Power"
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - lambda: 'id(matrix_display).set_enabled(true);'
+    turn_off_action:
+      - lambda: 'id(matrix_display).set_enabled(false);'
+
+# 128x64 FM6373 + TC7559KB (1/64 scan, full-width serial) on ESP32-Trinity
+# All HUB75 pins default to Brian Lough's ESP32-Trinity pinout.
+display:
+  - platform: fm6373_hub75
+    id: matrix_display
+    width: 128
+    height: 64
+    brightness: 40
+    rgb_order: RGB
+    register_profile: tc7559kb_64s   # or dp32020b_64s
+    row_addr_type: 2                 # 2 (default A+B+C with 250ns C setup/hold) or 1
+    driver_mode: hybrid_dma          # hybrid_dma (default), i2s_dma, or direct_gpio
+    clock_speed: 8000000             # 4000000, 5000000, 6666667, 8000000, or 10000000
+    clock_phase: false               # false = rising CLK centered in stable data window
+    invert_oe: false
+    test_pattern: false              # set true to render built-in R/G/B/W test bars on boot
+    update_interval: 100ms
+    lambda: |-
+      static int x_pos = 8;
+
+      // 1px white outer border
+      it.rectangle(0, 0, it.get_width(), it.get_height(), Color(255, 255, 255));
+
+      // 4 colored corner squares (TL=R, TR=G, BL=B, BR=Y)
+      it.filled_rectangle(2, 2, 4, 4, Color(255, 0, 0));
+      it.filled_rectangle(it.get_width() - 6, 2, 4, 4, Color(0, 255, 0));
+      it.filled_rectangle(2, it.get_height() - 6, 4, 4, Color(0, 0, 255));
+      it.filled_rectangle(it.get_width() - 6, it.get_height() - 6, 4, 4, Color(255, 255, 0));
+
+      // R / G / B / W solid color bars
+      it.filled_rectangle(8, 22, 26, 12, Color(255, 0, 0));
+      it.filled_rectangle(36, 22, 26, 12, Color(0, 255, 0));
+      it.filled_rectangle(64, 22, 26, 12, Color(0, 0, 255));
+      it.filled_rectangle(92, 22, 28, 12, Color(255, 255, 255));
+
+      // Moving cyan indicator bar
+      it.filled_rectangle(x_pos, 42, 8, 4, Color(0, 255, 255));
+      x_pos += 2;
+      if (x_pos > it.get_width() - 16) x_pos = 8;
