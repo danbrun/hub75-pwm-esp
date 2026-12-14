@@ -246,6 +246,53 @@ void FM6373Hub75Display::set_brightness(uint8_t brightness_pct) {
   this->rebuild_gamma_luts_(brightness_pct);
 }
 
+void FM6373Hub75Display::set_enabled(bool enabled) {
+  const bool prev = this->enabled_.exchange(enabled, std::memory_order_acq_rel);
+  if (enabled && !prev && this->refresh_task_ != nullptr &&
+      !this->ota_paused_.load(std::memory_order_acquire)) {
+    xTaskNotifyGive(this->refresh_task_);
+  }
+}
+
+void FM6373Hub75Display::pause_for_ota() {
+  this->ota_paused_.store(true, std::memory_order_release);
+  if (this->refresh_task_ == nullptr || !this->running_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const int64_t t0_us = esp_timer_get_time();
+  static constexpr int64_t TIMEOUT_US = 120000;  // 120 ms covers worst-case active frame + blank flush
+  while (!this->refresh_parked_.load(std::memory_order_acquire)) {
+    if ((esp_timer_get_time() - t0_us) >= TIMEOUT_US) {
+      ESP_LOGW(TAG, "Timed out waiting for display refresh to park before OTA");
+      return;
+    }
+    vTaskDelay(1);
+  }
+  const uint32_t elapsed_ms = static_cast<uint32_t>((esp_timer_get_time() - t0_us) / 1000);
+  ESP_LOGI(TAG, "Display paused and blanked for OTA (%lu ms)", static_cast<unsigned long>(elapsed_ms));
+}
+
+void FM6373Hub75Display::resume_from_ota() {
+  const bool was_paused = this->ota_paused_.exchange(false, std::memory_order_acq_rel);
+  if (was_paused && this->refresh_task_ != nullptr &&
+      this->enabled_.load(std::memory_order_acquire)) {
+    ESP_LOGI(TAG, "Resuming display refresh after OTA abort/error");
+    xTaskNotifyGive(this->refresh_task_);
+  }
+}
+
+#ifdef USE_OTA_STATE_LISTENER
+void FM6373Hub75Display::on_ota_global_state(ota::OTAState state, float progress,
+                                             uint8_t error, ota::OTAComponent *comp) {
+  if (state == ota::OTA_STARTED) {
+    this->pause_for_ota();
+  } else if (state == ota::OTA_ERROR || state == ota::OTA_ABORT) {
+    this->resume_from_ota();
+  }
+}
+#endif
+
 void IRAM_ATTR FM6373Hub75Display::patch_head_reg3_(uint16_t wr, uint16_t wg, uint16_t wb) {
   if (this->head_32_ == nullptr || this->driver_mode_ != DRIVER_MODE_I2S_DMA) return;
   uint16_t *head16 = reinterpret_cast<uint16_t *>(this->head_32_);
@@ -684,14 +731,12 @@ bool FM6373Hub75Display::init_i2s_dma_() {
   return true;
 }
 
-void IRAM_ATTR FM6373Hub75Display::configure_slot_descriptors_(uint8_t slot,
-                                                               uint32_t word_count32,
-                                                               bool is_last_chunk) {
+lldesc_t *IRAM_ATTR FM6373Hub75Display::configure_slot_descriptors_(uint8_t slot,
+                                                                      uint32_t word_count32) {
   lldesc_t *d_arr = this->desc_[slot];
-  const uint8_t next_slot = static_cast<uint8_t>((slot + 1u) % DMA_RING_SLOTS);
-  lldesc_t *next_head = &this->desc_[next_slot][0];
   uint8_t *base_buf = reinterpret_cast<uint8_t *>(this->dma_buf32_[slot]);
   uint32_t rem_bytes = word_count32 * sizeof(uint32_t);
+  lldesc_t *tail_desc = &d_arr[0];
 
   for (uint32_t d = 0; d < DESC_PER_HALF; ++d) {
     const uint32_t chunk_bytes = (rem_bytes > DESC_BYTES) ? DESC_BYTES : rem_bytes;
@@ -704,8 +749,9 @@ void IRAM_ATTR FM6373Hub75Display::configure_slot_descriptors_(uint8_t slot,
 
     if (rem_bytes == 0) {
       d_arr[d].eof = 1;
-      d_arr[d].qe.stqe_next = is_last_chunk ? nullptr : next_head;
+      d_arr[d].qe.stqe_next = nullptr;
       d_arr[d].owner = 1;
+      tail_desc = &d_arr[d];
       break;
     } else {
       d_arr[d].eof = 0;
@@ -714,6 +760,7 @@ void IRAM_ATTR FM6373Hub75Display::configure_slot_descriptors_(uint8_t slot,
     }
   }
   asm volatile("memw" ::: "memory");
+  return tail_desc;
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -721,7 +768,8 @@ __attribute__((optimize("O3")))
 #endif
 void IRAM_ATTR FM6373Hub75Display::fill_half_words32_(uint32_t *dst32,
                                                       uint32_t start_word32,
-                                                      uint32_t word_count32) {
+                                                      uint32_t word_count32,
+                                                      bool blank_frame) {
   uint32_t pos32 = start_word32;
   uint32_t rem32 = word_count32;
   const uint32_t head_end32 = this->head_words32_;
@@ -748,9 +796,8 @@ void IRAM_ATTR FM6373Hub75Display::fill_half_words32_(uint32_t *dst32,
     uint32_t chip_slot = u_word32 >> 3;
     const uint32_t n_chips = n_words32 >> 3;
 
-    const bool enabled = this->enabled_.load(std::memory_order_relaxed);
     const uint16_t *fb =
-        enabled ? this->fb_[this->front_fb_.load(std::memory_order_acquire)] : nullptr;
+        blank_frame ? nullptr : this->fb_[this->front_fb_.load(std::memory_order_acquire)];
     const uint8_t lut_idx = this->active_lut_.load(std::memory_order_acquire);
     const uint32_t *lut_r32 = this->lut_r32_[lut_idx];
     const uint32_t *lut_g32 = this->lut_g32_[lut_idx];
@@ -859,6 +906,17 @@ void IRAM_ATTR FM6373Hub75Display::handle_i2s_isr_() {
   }
 }
 
+void IRAM_ATTR FM6373Hub75Display::park_refresh_task_() {
+  (void) ulTaskNotifyTake(pdTRUE, 0);
+  this->refresh_parked_.store(true, std::memory_order_release);
+  while (this->running_.load(std::memory_order_acquire) &&
+         (!this->enabled_.load(std::memory_order_acquire) ||
+          this->ota_paused_.load(std::memory_order_acquire))) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+  }
+  this->refresh_parked_.store(false, std::memory_order_release);
+}
+
 void IRAM_ATTR FM6373Hub75Display::refresh_task_loop_dma_() {
   // Allocate I2S interrupt directly on Core 1 so ISRs never preempt Wi-Fi/TCP on Core 0
   const int irq_source = (this->i2s_port_ == 0) ? ETS_I2S0_INTR_SOURCE : ETS_I2S1_INTR_SOURCE;
@@ -875,8 +933,19 @@ void IRAM_ATTR FM6373Hub75Display::refresh_task_loop_dma_() {
   uint32_t idle_start_cycles = static_cast<uint32_t>(esp_cpu_get_cycle_count());
   static constexpr uint32_t CYCLES_PER_US = 240u;
   static constexpr uint32_t FRAME_END_SLEEP_CYCLES = FRAME_END_SLEEP_US * CYCLES_PER_US;
+  bool panel_cleared = false;
 
   while (this->running_.load(std::memory_order_acquire)) {
+    const bool want_off = !this->enabled_.load(std::memory_order_acquire) ||
+                          this->ota_paused_.load(std::memory_order_acquire);
+    if (want_off && panel_cleared) {
+      this->disconnect_i2s_pins_to_gpio_idle_();
+      this->park_refresh_task_();
+      idle_start_cycles = static_cast<uint32_t>(esp_cpu_get_cycle_count()) - FRAME_END_SLEEP_CYCLES;
+      continue;
+    }
+    const bool blank_frame = want_off;
+
     const uint32_t t_frame0_cycles = static_cast<uint32_t>(esp_cpu_get_cycle_count());
 
     // Tear-free front/back buffer swap at clean frame boundary
@@ -897,17 +966,24 @@ void IRAM_ATTR FM6373Hub75Display::refresh_task_loop_dma_() {
     // Reset I2S TX + FIFO + DMA outlink state while HUB75 pins sit isolated at GPIO idle
     this->disconnect_i2s_pins_to_gpio_idle_();
 
-    // Pre-fill initial 3 slots (1.54 ms lookahead at 8 MHz) concurrently during the 300 us idle gap
+    // Pre-fill initial 3 slots (1.54 ms lookahead at 8 MHz) concurrently during the 300 us idle gap.
+    // Each slot ends with stqe_next = nullptr and is linked onto the prior slot only after filling,
+    // so any Core 1 flash stall halts tx_stop_en=1 cleanly instead of wrapping over stale slots.
     uint32_t next_chunk_to_fill = 0;
+    lldesc_t *prev_tail_desc = nullptr;
     for (uint8_t s = 0; s < DMA_PREFILL_SLOTS && next_chunk_to_fill < total_chunks; ++s) {
       const uint32_t start_w32 = next_chunk_to_fill * DMA_HALF_WORDS32;
       const uint32_t rem_w32 = this->total_words32_ - start_w32;
       const uint32_t count_w32 = (rem_w32 > DMA_HALF_WORDS32) ? DMA_HALF_WORDS32 : rem_w32;
-      const bool is_last = (next_chunk_to_fill + 1u == total_chunks);
 
       const uint32_t c0 = static_cast<uint32_t>(esp_cpu_get_cycle_count());
-      this->fill_half_words32_(this->dma_buf32_[s], start_w32, count_w32);
-      this->configure_slot_descriptors_(s, count_w32, is_last);
+      this->fill_half_words32_(this->dma_buf32_[s], start_w32, count_w32, blank_frame);
+      lldesc_t *tail_desc = this->configure_slot_descriptors_(s, count_w32);
+      if (prev_tail_desc != nullptr) {
+        prev_tail_desc->qe.stqe_next = &this->desc_[s][0];
+        asm volatile("memw" ::: "memory");
+      }
+      prev_tail_desc = tail_desc;
       const uint32_t c1 = static_cast<uint32_t>(esp_cpu_get_cycle_count());
       this->record_fill_time_((c1 - c0) / CYCLES_PER_US);
       ++next_chunk_to_fill;
@@ -982,39 +1058,67 @@ void IRAM_ATTR FM6373Hub75Display::refresh_task_loop_dma_() {
 
     // Keep all 6 ring slots (3.07 ms lookahead at 8 MHz) topped up ahead of hardware DMA
     uint32_t chunks_completed = 0;
+    bool frame_underran = false;
     while (true) {
-      const uint32_t done = this->isr_half_done_count_;
+      // Read total_eof before half_done_count_ (matching ISR write order)
       const bool total_eof = this->isr_frame_eof_;
+      asm volatile("" ::: "memory");
+      const uint32_t done = this->isr_half_done_count_;
 
       if (done > chunks_completed) {
         if (done >= next_chunk_to_fill && next_chunk_to_fill < total_chunks) {
           this->underrun_count_.fetch_add(1, std::memory_order_relaxed);
+          frame_underran = true;
         }
         chunks_completed = done;
       }
 
+      if (total_eof) {
+        if (chunks_completed < total_chunks) {
+          this->underrun_count_.fetch_add(1, std::memory_order_relaxed);
+          frame_underran = true;
+        }
+        break;
+      }
+
       while (next_chunk_to_fill < total_chunks &&
              (next_chunk_to_fill - chunks_completed) < DMA_RING_SLOTS) {
+        if (this->isr_frame_eof_) {
+          break;
+        }
         const uint8_t target_slot = static_cast<uint8_t>(next_chunk_to_fill % DMA_RING_SLOTS);
         const uint32_t start_w32 = next_chunk_to_fill * DMA_HALF_WORDS32;
         const uint32_t rem_w32 = this->total_words32_ - start_w32;
         const uint32_t count_w32 = (rem_w32 > DMA_HALF_WORDS32) ? DMA_HALF_WORDS32 : rem_w32;
-        const bool is_last = (next_chunk_to_fill + 1u == total_chunks);
 
         const uint32_t c0 = static_cast<uint32_t>(esp_cpu_get_cycle_count());
-        this->fill_half_words32_(this->dma_buf32_[target_slot], start_w32, count_w32);
-        this->configure_slot_descriptors_(target_slot, count_w32, is_last);
+        this->fill_half_words32_(this->dma_buf32_[target_slot], start_w32, count_w32, blank_frame);
+        lldesc_t *tail_desc = this->configure_slot_descriptors_(target_slot, count_w32);
+        if (prev_tail_desc != nullptr) {
+          prev_tail_desc->qe.stqe_next = &this->desc_[target_slot][0];
+          asm volatile("memw" ::: "memory");
+        }
+        prev_tail_desc = tail_desc;
         const uint32_t c1 = static_cast<uint32_t>(esp_cpu_get_cycle_count());
         this->record_fill_time_((c1 - c0) / CYCLES_PER_US);
         ++next_chunk_to_fill;
       }
 
-      if (total_eof || chunks_completed >= total_chunks) {
+      if (this->isr_frame_eof_) {
+        asm volatile("" ::: "memory");
+        if (this->isr_half_done_count_ < total_chunks) {
+          this->underrun_count_.fetch_add(1, std::memory_order_relaxed);
+          frame_underran = true;
+        }
+        break;
+      }
+      if (chunks_completed >= total_chunks) {
         break;
       }
 
       if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50)) == 0) {
         this->underrun_count_.fetch_add(1, std::memory_order_relaxed);
+        frame_underran = true;
         break;
       }
     }
@@ -1034,6 +1138,7 @@ void IRAM_ATTR FM6373Hub75Display::refresh_task_loop_dma_() {
     // Return all HUB75 pins to clean GPIO LOW idle and begin timing the 300 us inter-frame pause
     this->disconnect_i2s_pins_to_gpio_idle_();
     idle_start_cycles = static_cast<uint32_t>(esp_cpu_get_cycle_count());
+    panel_cleared = blank_frame && !frame_underran;
 
     const uint32_t frame_us =
         (idle_start_cycles - t_frame0_cycles) / CYCLES_PER_US;
@@ -1142,7 +1247,7 @@ void IRAM_ATTR FM6373Hub75Display::gpio_send_register_rgb_(uint16_t wr, uint16_t
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
 #endif
-void IRAM_ATTR FM6373Hub75Display::emit_frame_direct_gpio_() {
+void IRAM_ATTR FM6373Hub75Display::emit_frame_direct_gpio_(bool blank_frame) {
   const uint32_t clk = this->mask_clk_;
   const uint32_t lat = this->mask_lat_;
   const uint32_t data_ctrl_all =
@@ -1179,9 +1284,8 @@ void IRAM_ATTR FM6373Hub75Display::emit_frame_direct_gpio_() {
   }
 
   // 3. Phase 4: Fast branchless table-driven upload (~4 MHz atomic GPIO.out_w1tc/w1ts)
-  const bool enabled = this->enabled_.load(std::memory_order_relaxed);
   const uint16_t *fb =
-      enabled ? this->fb_[this->front_fb_.load(std::memory_order_acquire)] : nullptr;
+      blank_frame ? nullptr : this->fb_[this->front_fb_.load(std::memory_order_acquire)];
   const uint8_t lut_idx = this->active_lut_.load(std::memory_order_acquire);
   const uint32_t *lut_r = this->lut_r32_[lut_idx];
   const uint32_t *lut_g = this->lut_g32_[lut_idx];
@@ -1233,20 +1337,34 @@ void IRAM_ATTR FM6373Hub75Display::emit_frame_direct_gpio_() {
 }
 
 void FM6373Hub75Display::refresh_task_loop_gpio_() {
+  bool panel_cleared = false;
   while (this->running_.load(std::memory_order_acquire)) {
+    const bool want_off = !this->enabled_.load(std::memory_order_acquire) ||
+                          this->ota_paused_.load(std::memory_order_acquire);
+    if (want_off && panel_cleared) {
+      this->disconnect_i2s_pins_to_gpio_idle_();
+      this->park_refresh_task_();
+      continue;
+    }
+    const bool blank_frame = want_off;
+
     const int64_t t0 = esp_timer_get_time();
     if (this->swap_pending_.exchange(false, std::memory_order_acq_rel)) {
       const uint8_t new_front = this->front_fb_.load(std::memory_order_relaxed) ^ 1u;
       this->front_fb_.store(new_front, std::memory_order_release);
     }
 
-    this->emit_frame_direct_gpio_();
+    this->emit_frame_direct_gpio_(blank_frame);
+    panel_cleared = blank_frame;
     const uint32_t frame_us = static_cast<uint32_t>(esp_timer_get_time() - t0);
     this->last_frame_us_.store(frame_us, std::memory_order_relaxed);
     this->frame_count_.fetch_add(1, std::memory_order_relaxed);
 
-    // Yield 1 FreeRTOS tick between direct-GPIO frames so Core 1 loopTask & IDLE1 TWDT run cleanly
-    vTaskDelay(1);
+    // Yield 1 FreeRTOS tick between direct-GPIO frames so Core 1 loopTask & IDLE1 TWDT run cleanly.
+    // Skip when blanking so pause_for_ota() finishes promptly on the next loop iteration.
+    if (!blank_frame) {
+      vTaskDelay(1);
+    }
   }
 }
 
@@ -1425,6 +1543,9 @@ void FM6373Hub75Display::setup() {
     this->mark_failed();
     return;
   }
+#ifdef USE_OTA_STATE_LISTENER
+  ota::get_global_ota_callback()->add_global_state_listener(this);
+#endif
 }
 
 void FM6373Hub75Display::stop_refresh_task_() {
@@ -1476,10 +1597,19 @@ void FM6373Hub75Display::draw_absolute_pixel_internal(int x, int y, Color color)
 }
 
 void FM6373Hub75Display::update() {
-  uint32_t spins = 0;
-  while (this->swap_pending_.load(std::memory_order_acquire) && spins < 10) {
-    vTaskDelay(1);
-    ++spins;
+  if (this->ota_paused_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (this->refresh_parked_.load(std::memory_order_acquire)) {
+    // Refresh task is parked (display disabled), so consume any unconsumed swap flag without spinning
+    this->swap_pending_.store(false, std::memory_order_release);
+  } else {
+    uint32_t spins = 0;
+    while (this->swap_pending_.load(std::memory_order_acquire) && spins < 10) {
+      vTaskDelay(1);
+      ++spins;
+    }
   }
 
   const uint8_t front = this->front_fb_.load(std::memory_order_acquire);
@@ -1522,7 +1652,16 @@ void FM6373Hub75Display::loop() {
     const uint32_t frame_us = this->last_frame_us_.load(std::memory_order_relaxed);
     const size_t free_ram = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 
-    if (this->driver_mode_ == DRIVER_MODE_DIRECT_GPIO) {
+    if (this->refresh_parked_.load(std::memory_order_relaxed)) {
+      const char *reason = this->ota_paused_.load(std::memory_order_relaxed) ? "ota_paused" : "disabled";
+      ESP_LOGI(TAG,
+               "FM6373[%s]: IDLE (%s) frames=%lu underruns=%lu nonzero_px=%lu fb=%u free_ram=%uB",
+               driver_mode_name(this->driver_mode_), reason,
+               static_cast<unsigned long>(frames),
+               static_cast<unsigned long>(this->underrun_count_.load(std::memory_order_relaxed)),
+               static_cast<unsigned long>(nonzero_px), front,
+               static_cast<unsigned>(free_ram));
+    } else if (this->driver_mode_ == DRIVER_MODE_DIRECT_GPIO) {
       const uint32_t clk_khz = frame_us > 0 ? (144024000u / frame_us) : 0;
       ESP_LOGI(TAG,
                "FM6373[direct_gpio]: frames=%lu (%.1f fps) frame_us=%lu (~%lu kHz) nonzero_px=%lu fb=%u free_ram=%uB",
@@ -1577,6 +1716,11 @@ void FM6373Hub75Display::dump_config() {
   }
   ESP_LOGCONFIG(TAG, "  Test Pattern: %s | Brightness: %u%%",
                 this->test_pattern_ ? "ENABLED" : "NO", this->brightness_pct_);
+#ifdef USE_OTA_STATE_LISTENER
+  ESP_LOGCONFIG(TAG, "  Auto-Pause on OTA: ENABLED");
+#else
+  ESP_LOGCONFIG(TAG, "  Auto-Pause on OTA: NO (ota component not present)");
+#endif
   ESP_LOGCONFIG(TAG, "  Pins R1=%d G1=%d B1=%d R2=%d G2=%d B2=%d",
                 this->pin_r1_, this->pin_g1_, this->pin_b1_,
                 this->pin_r2_, this->pin_g2_, this->pin_b2_);

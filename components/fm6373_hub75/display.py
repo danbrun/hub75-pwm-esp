@@ -1,7 +1,10 @@
+import inspect
+
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import pins
 from esphome.components import display, esp32
+from esphome.core import CORE
 from esphome.const import (
     CONF_BRIGHTNESS,
     CONF_HEIGHT,
@@ -148,6 +151,16 @@ async def to_code(config):
     cg.add(var.set_extra_row_cycles(config[CONF_EXTRA_ROW_CYCLES]))
     cg.add(var.set_driver_mode(config[CONF_DRIVER_MODE]))
     cg.add(var.set_test_pattern(config[CONF_TEST_PATTERN]))
+
+    # Enable ESPHome's global OTA state listener when any OTA component is present,
+    # without requiring an ota: component in YAML or any user-side OTA triggers.
+    if "ota" in CORE.loaded_integrations or "ota" in CORE.config:
+        from esphome.components import ota
+
+        if hasattr(ota, "request_ota_state_listeners"):
+            res = ota.request_ota_state_listeners()
+            if inspect.isawaitable(res):
+                await res
 
     cg.add(
         var.set_pins(

@@ -5,6 +5,10 @@
 
 #include "esphome/components/display/display_buffer.h"
 #include "esphome/core/component.h"
+#include "esphome/core/defines.h"
+#ifdef USE_OTA_STATE_LISTENER
+#include "esphome/components/ota/ota_backend.h"
+#endif
 
 #include <esp_intr_alloc.h>
 #include <freertos/FreeRTOS.h>
@@ -39,7 +43,12 @@ enum DriverMode : uint8_t {
   DRIVER_MODE_DIRECT_GPIO = 2,
 };
 
-class FM6373Hub75Display : public display::DisplayBuffer {
+class FM6373Hub75Display : public display::DisplayBuffer
+#ifdef USE_OTA_STATE_LISTENER
+                           ,
+                           public ota::OTAGlobalStateListener
+#endif
+{
  public:
   void setup() override;
   void loop() override;
@@ -79,8 +88,16 @@ class FM6373Hub75Display : public display::DisplayBuffer {
   // Runtime controls (safe to call from ESPHome lambdas / HA entities)
   void set_brightness(uint8_t brightness_pct);
   uint8_t get_brightness() const { return this->brightness_pct_; }
-  void set_enabled(bool enabled) { this->enabled_.store(enabled, std::memory_order_relaxed); }
+  void set_enabled(bool enabled);
   bool is_enabled() const { return this->enabled_.load(std::memory_order_relaxed); }
+
+  // OTA pause/resume hooks (invoked automatically via ESPHome global OTA state listener)
+  void pause_for_ota();
+  void resume_from_ota();
+#ifdef USE_OTA_STATE_LISTENER
+  void on_ota_global_state(ota::OTAState state, float progress, uint8_t error,
+                           ota::OTAComponent *comp) override;
+#endif
 
  protected:
   void draw_absolute_pixel_internal(int x, int y, Color color) override;
@@ -136,15 +153,16 @@ class FM6373Hub75Display : public display::DisplayBuffer {
 
   // DMA waveform & buffer helpers (NOTE: IRAM_ATTR placed only on .cpp definitions)
   void patch_head_reg3_(uint16_t wr, uint16_t wg, uint16_t wb);
-  void configure_slot_descriptors_(uint8_t slot, uint32_t word_count32, bool is_last_chunk);
-  void fill_half_words32_(uint32_t *dst32, uint32_t start_word32, uint32_t word_count32);
+  lldesc_t *configure_slot_descriptors_(uint8_t slot, uint32_t word_count32);
+  void fill_half_words32_(uint32_t *dst32, uint32_t start_word32, uint32_t word_count32,
+                          bool blank_frame);
   void record_fill_time_(uint32_t fill_us);
 
   // Direct-GPIO bit-bang helpers (used by hybrid_dma Phase 1+2 and direct_gpio fallback)
   void gpio_send_lat_pulses_(int pulses);
   void gpio_send_register_fixed_(uint16_t word);
   void gpio_send_register_rgb_(uint16_t wr, uint16_t wg, uint16_t wb);
-  void emit_frame_direct_gpio_();
+  void emit_frame_direct_gpio_(bool blank_frame);
 
   static void i2s_isr_trampoline_(void *arg);
   void handle_i2s_isr_();
@@ -152,6 +170,7 @@ class FM6373Hub75Display : public display::DisplayBuffer {
   static void refresh_task_trampoline_(void *arg);
   void refresh_task_loop_dma_();
   void refresh_task_loop_gpio_();
+  void park_refresh_task_();
 
   // Panel geometry & YAML options
   uint16_t width_{128};
@@ -206,6 +225,8 @@ class FM6373Hub75Display : public display::DisplayBuffer {
   uint8_t back_fb_{1};
   std::atomic<bool> swap_pending_{false};
   std::atomic<bool> enabled_{true};
+  std::atomic<bool> ota_paused_{false};
+  std::atomic<bool> refresh_parked_{false};
   std::atomic<bool> running_{false};
 
   // Double-buffered pre-expanded CIE1931 11-bit ([15:5]) LUTs:
